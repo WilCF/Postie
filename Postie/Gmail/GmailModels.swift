@@ -27,6 +27,7 @@ nonisolated struct GmailMessage: Identifiable, Equatable, Sendable {
     var htmlBody: String? = nil
     var attachments: [MailAttachment] = []
     var calendarSources: [CalendarSource] = []
+    var inlineImages: [InlineImage] = []
     var replyTo = ""
     var labelIDs: Set<String>
 }
@@ -183,6 +184,7 @@ nonisolated struct GmailThreadResource: Decodable, Sendable {
                 body: content?.plainText ?? "", bodyLoaded: includeBody, htmlBody: content?.html,
                 attachments: message.payload?.attachments(messageID: message.id) ?? [],
                 calendarSources: message.payload?.calendarSources(messageID: message.id) ?? [],
+                inlineImages: message.payload?.inlineImages(messageID: message.id) ?? [],
                 replyTo: GmailText.decodeHeader(message.payload?.header("Reply-To") ?? ""),
                 labelIDs: Set(message.labelIds ?? [])
             )

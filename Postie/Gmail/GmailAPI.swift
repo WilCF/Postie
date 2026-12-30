@@ -60,7 +60,7 @@ nonisolated struct GmailURLTransport: GmailTransport {
 }
 
 // Reads are GETs; the only writes are archive and trash. Parsing and networking run off the UI actor.
-actor GmailAPI: GmailSyncReading, GmailSearching, GmailMutating, GmailSending, GmailDrafting, GmailSignatureLoading, GmailContactLoading, GmailAttachmentLoading, GoogleCalendarReading {
+actor GmailAPI: GmailSyncReading, GmailSearching, GmailLabelReading, GmailMutating, GmailSending, GmailDrafting, GmailSignatureLoading, GmailContactLoading, GmailAttachmentLoading, GoogleCalendarReading {
     private let transport: any GmailTransport
     private let accessToken: @MainActor @Sendable () async throws -> String
     /// Waits between retries of a rate-limited request.
@@ -168,11 +168,51 @@ actor GmailAPI: GmailSyncReading, GmailSearching, GmailMutating, GmailSending, G
         try await threads(in: mailbox, matching: query, pageToken: pageToken)
     }
 
-    private func threads(in mailbox: Mailbox?, matching search: String?, pageToken: String?) async throws -> GmailPage {
+    func labels() async throws -> [GmailLabel] {
+        let response: GmailLabelListResponse = try await get(path: "labels", query: [
+            URLQueryItem(name: "fields", value: "labels(id,name,type,labelListVisibility)")
+        ])
+        return (response.labels ?? []).compactMap { entry in
+            guard !entry.id.isEmpty, !entry.name.isEmpty else { return nil }
+            let type: GmailLabel.LabelType
+            if entry.type == "user" {
+                type = .user
+            } else if GmailCategory(rawValue: entry.id) != nil {
+                type = .system
+            } else {
+                return nil
+            }
+            return GmailLabel(
+                id: entry.id,
+                name: entry.name,
+                type: type,
+                labelListVisibility: entry.labelListVisibility
+            )
+        }
+    }
+
+    func labelUnreadCount(id: String) async throws -> Int {
+        let path = "labels/" + (try Self.pathComponent(id))
+        let label: GmailLabelDetailResponse = try await get(path: path, query: [
+            URLQueryItem(name: "fields", value: "id,messagesUnread")
+        ])
+        guard label.id == id else { throw GmailError.invalidResponse }
+        return max(0, label.messagesUnread ?? 0)
+    }
+
+    func threads(labelID: String, matching query: String?, pageToken: String?) async throws -> GmailPage {
+        guard !labelID.isEmpty else { throw GmailError.invalidResponse }
+        return try await threads(in: nil, labelID: labelID, matching: query, pageToken: pageToken)
+    }
+
+    private func threads(in mailbox: Mailbox?, labelID: String? = nil, matching search: String?, pageToken: String?) async throws -> GmailPage {
         // Outbox is a local send queue, not a Gmail label: the hub lists it.
         guard mailbox != .outbox else { return GmailPage(conversations: [], nextPageToken: nil) }
         var query = [URLQueryItem(name: "maxResults", value: "25")]
         var terms: [String] = []
+        if let labelID {
+            query.append(URLQueryItem(name: "labelIds", value: labelID))
+        }
         switch mailbox {
         case .inbox: query.append(URLQueryItem(name: "labelIds", value: "INBOX"))
         case .drafts: query.append(URLQueryItem(name: "labelIds", value: "DRAFT"))
@@ -185,7 +225,7 @@ actor GmailAPI: GmailSyncReading, GmailSearching, GmailMutating, GmailSending, G
             terms.append("-in:inbox -in:sent -in:drafts -in:spam -in:trash")
         case .outbox, nil: break
         }
-        if let search { terms.append(search) }
+        if let search, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { terms.append(search) }
         if !terms.isEmpty { query.append(URLQueryItem(name: "q", value: terms.joined(separator: " "))) }
         if let pageToken { query.append(URLQueryItem(name: "pageToken", value: pageToken)) }
         let page: GmailThreadList = try await get(path: "threads", query: query)
@@ -289,6 +329,7 @@ actor GmailAPI: GmailSyncReading, GmailSearching, GmailMutating, GmailSending, G
                                                                      query: [URLQueryItem(name: "format", value: "full")])
             let files = (message.payload?.attachments(messageID: attachment.messageID) ?? [])
                 + (message.payload?.calendarSources(messageID: attachment.messageID).compactMap(\.attachment) ?? [])
+                + (message.payload?.inlineImages(messageID: attachment.messageID).compactMap(\.attachment) ?? [])
             guard let fresh = files.first(where: { $0.partID == attachment.partID }) else { throw GmailError.http(code) }
             return try await download(messageID: fresh.messageID, attachmentID: fresh.attachmentID)
         }

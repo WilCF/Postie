@@ -127,11 +127,15 @@ struct MailThreadRow: View {
     }
 }
 
-/// The folder list of the Gmail reader.
+/// The folder, category, and Gmail label list of the Gmail reader.
 struct MailboxSidebar: View {
-    @Binding var selection: Mailbox?
-    /// Unread or draft counts to show next to a folder.
+    @Binding var selection: SidebarDestination?
+    /// Unread or draft counts to show next to a system folder.
     let badges: [Mailbox: Int]
+    var categoryBadges: [GmailCategory: Int] = [:]
+    var labels: GmailLabelSections = .empty
+    @State private var categoriesExpanded = true
+    @State private var showMoreLabels = false
 
     var body: some View {
         List(selection: $selection) {
@@ -139,10 +143,68 @@ struct MailboxSidebar: View {
                 ForEach(Mailbox.allCases) { mailbox in
                     Label(mailbox.title, systemImage: mailbox.symbol)
                         .badge(badges[mailbox] ?? 0)
-                        .tag(mailbox)
+                        .tag(SidebarDestination.mailbox(mailbox))
+                }
+            }
+            Section {
+                DisclosureGroup("Categories", isExpanded: $categoriesExpanded) {
+                    ForEach(GmailCategory.allCases) { category in
+                        Label(category.title, systemImage: category.symbol)
+                            .badge(categoryBadges[category] ?? 0)
+                            .tag(SidebarDestination.category(category))
+                    }
+                }
+            }
+            if !labels.isEmpty {
+                Section("Labels") {
+                    ForEach(labels.visible) { node in
+                        LabelTreeRow(node: node)
+                    }
+                    if !labels.hidden.isEmpty {
+                        DisclosureGroup("More", isExpanded: $showMoreLabels) {
+                            ForEach(labels.hidden) { node in
+                                LabelTreeRow(node: node)
+                            }
+                        }
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
+    }
+}
+
+private struct LabelTreeRow: View {
+    let node: GmailLabelNode
+    @State private var isExpanded = true
+
+    var body: some View {
+        if node.children.isEmpty {
+            labelView
+                .tag(SidebarDestination.label(name: node.fullName))
+        } else if node.isSelectable {
+            DisclosureGroup(isExpanded: $isExpanded) {
+                ForEach(node.children) { child in
+                    LabelTreeRow(node: child)
+                }
+            } label: {
+                labelView
+            }
+            .tag(SidebarDestination.label(name: node.fullName))
+        } else {
+            DisclosureGroup(isExpanded: $isExpanded) {
+                ForEach(node.children) { child in
+                    LabelTreeRow(node: child)
+                }
+            } label: {
+                Label(node.name, systemImage: "folder")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var labelView: some View {
+        Label(node.name, systemImage: "tag")
+            .badge(node.unreadCount)
     }
 }

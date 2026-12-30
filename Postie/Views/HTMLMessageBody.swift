@@ -5,10 +5,22 @@ struct HTMLMessageBody: View {
     let html: String
     let plainText: String
     var messageTextSize = MessageTextSize.defaultSize
+    var inlineImages: [InlineImage] = []
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
+    @Environment(\.attachmentLoader) private var attachmentLoader
     @State private var height: CGFloat = 140
     @State private var failed = false
+    @State private var resolvedHTML: String?
+
+    private struct CIDRequest: Hashable {
+        let html: String
+        let images: [InlineImage]
+    }
+
+    private var renderedHTML: String {
+        resolvedHTML ?? CIDImageResolver.resolveInline(html: html, images: inlineImages)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -23,7 +35,7 @@ struct HTMLMessageBody: View {
                     .foregroundStyle(.secondary)
             } else {
                 EmailHTMLWebView(
-                    html: html, dark: colorScheme == .dark,
+                    html: renderedHTML, dark: colorScheme == .dark,
                     textScale: MessageTextSize.scale(for: messageTextSize),
                     heightChanged: { height = $0 }, failed: { failed = true },
                     openLink: { openURL($0) }
@@ -33,7 +45,49 @@ struct HTMLMessageBody: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: html) { _, _ in failed = false }
+        .onChange(of: html) { _, _ in
+            failed = false
+            resolvedHTML = nil
+        }
+        .onChange(of: inlineImages) { _, _ in
+            resolvedHTML = nil
+        }
+        .task(id: CIDRequest(html: html, images: inlineImages)) {
+            let updated = await resolveCIDImages()
+            guard !Task.isCancelled, let updated else { return }
+            resolvedHTML = updated
+        }
+    }
+
+    private func resolveCIDImages() async -> String? {
+        let referenced = CIDImageResolver.referencedCIDs(in: html)
+        guard !referenced.isEmpty, !inlineImages.isEmpty else { return nil }
+        var uris: [String: String] = [:]
+        var neededDownloads: [InlineImage] = []
+        for image in inlineImages where referenced.contains(image.contentID) {
+            if let data = image.data, let uri = image.dataURI(for: data) {
+                uris[image.contentID] = uri
+            } else if image.attachment != nil {
+                neededDownloads.append(image)
+            }
+        }
+        if !neededDownloads.isEmpty, let attachmentLoader {
+            for image in neededDownloads {
+                guard !Task.isCancelled, let attachment = image.attachment else { continue }
+                do {
+                    let url = try await attachmentLoader(attachment)
+                    let bytes = try await InlineImage.readFile(url)
+                    if let uri = image.dataURI(for: bytes) {
+                        uris[image.contentID] = uri
+                    }
+                } catch {
+                    // Leave unresolved CID images as-is rather than failing the whole message body.
+                }
+            }
+        }
+        guard !uris.isEmpty else { return nil }
+        let updated = CIDImageResolver.replaceCIDs(in: html, with: uris)
+        return updated == html ? nil : updated
     }
 }
 

@@ -180,7 +180,7 @@ private struct MessageView: View {
                     CalendarInvitationList(messageID: message.id)
                 }
                 if let html = message.htmlBody {
-                    HTMLMessageBody(html: html, plainText: message.body, messageTextSize: messageTextSize)
+                    HTMLMessageBody(html: html, plainText: message.body, messageTextSize: messageTextSize, inlineImages: message.inlineImages)
                         .id(message.id)
                 } else {
                     Text(message.body)

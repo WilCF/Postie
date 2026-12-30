@@ -21,17 +21,17 @@ struct GmailInboxView: View {
 
     private var readerIsActive: Bool { scenePhase == .active && appearsActive && screensAwake }
 
-    private var mailboxSelection: Binding<Mailbox?> {
+    private var sidebarSelection: Binding<SidebarDestination?> {
         Binding(
-            get: { hub.mailbox },
-            set: { mailbox in
-                if let mailbox { model.changeMailbox(mailbox) }
+            get: { hub.destination },
+            set: { destination in
+                if let destination { model.changeDestination(destination) }
             }
         )
     }
 
     private struct MailboxRequest: Hashable {
-        let mailbox: Mailbox
+        let destination: SidebarDestination
         let accounts: [String]
     }
 
@@ -45,8 +45,9 @@ struct GmailInboxView: View {
     var body: some View {
         let actions = model.mailActions
         NavigationSplitView {
-            MailboxSidebar(selection: mailboxSelection, badges: hub.sidebarBadges)
-                .navigationSplitViewColumnWidth(min: 160, ideal: 180, max: 240)
+            MailboxSidebar(selection: sidebarSelection, badges: hub.sidebarBadges,
+                           categoryBadges: hub.categoryUnreadCounts, labels: hub.labelSections)
+                .navigationSplitViewColumnWidth(min: 170, ideal: 200, max: 260)
         } content: {
             ConversationListView(model: model, listIsFocused: $listIsFocused)
                 .navigationSplitViewColumnWidth(min: 280, ideal: 330, max: 440)
@@ -61,7 +62,7 @@ struct GmailInboxView: View {
             ConversationDetailView(model: model)
                 .navigationSplitViewColumnWidth(min: 420, ideal: 620)
         }
-        .navigationTitle(hub.mailbox.title)
+        .navigationTitle(hub.destinationTitle)
         .searchable(text: $model.searchText, placement: .toolbar, prompt: "Search")
         .searchFocused($searchIsFocused)
         .toolbar { MailToolbar(actions: actions) }
@@ -74,7 +75,7 @@ struct GmailInboxView: View {
             model.composer = nil
         }
         // Also runs when an account is added, so its mail appears without choosing a folder again.
-        .task(id: MailboxRequest(mailbox: hub.mailbox, accounts: hub.sessions.map(\.id))) {
+        .task(id: MailboxRequest(destination: hub.destination, accounts: hub.sessions.map(\.id))) {
             await hub.refresh()
         }
         // Searches as you type, after a short pause. A new keystroke cancels the pending request.

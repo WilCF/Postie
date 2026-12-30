@@ -6,6 +6,8 @@ import os
 @Observable
 final class GmailReaderStore {
     private(set) var mailbox: Mailbox
+    private(set) var activeDestination: SidebarDestination
+    private(set) var labels: [GmailLabel] = []
     private(set) var unreadInboxCount: Int?
     /// How many drafts the account has. Nil until Gmail has been asked.
     private(set) var draftCount: Int?
@@ -40,6 +42,7 @@ final class GmailReaderStore {
     // What the account's API can do, worked out once instead of casting on every call.
     @ObservationIgnored private let mutator: (any GmailMutating)?
     @ObservationIgnored private let searcher: (any GmailSearching)?
+    @ObservationIgnored private let labelReader: (any GmailLabelReading)?
     @ObservationIgnored private let attachmentLoader: (any GmailAttachmentLoading)?
     @ObservationIgnored private let sender: (any GmailSending)?
     @ObservationIgnored private let signatureLoader: (any GmailSignatureLoading)?
@@ -48,6 +51,8 @@ final class GmailReaderStore {
     @ObservationIgnored private let calendarReader: (any GoogleCalendarReading)?
     /// Google's contacts are not asked for again before this, so a failing request is not repeated every refresh.
     @ObservationIgnored private var nextContactsFetch = Date.distantPast
+    /// Labels and their unread counts are throttled separately to stay gentle on Gmail API quotas.
+    @ObservationIgnored private var nextLabelsFetch = Date.distantPast
     @ObservationIgnored private var consecutiveRefreshFailures = 0
     @ObservationIgnored private let cache: GmailCacheSession?
     @ObservationIgnored private let synchronizer: GmailSyncCoordinator?
@@ -67,6 +72,7 @@ final class GmailReaderStore {
         self.api = api
         mutator = api as? any GmailMutating
         searcher = api as? any GmailSearching
+        labelReader = api as? any GmailLabelReading
         attachmentLoader = api as? any GmailAttachmentLoading
         sender = api as? any GmailSending
         signatureLoader = api as? any GmailSignatureLoading
@@ -74,6 +80,7 @@ final class GmailReaderStore {
         contactLoader = api as? any GmailContactLoading
         calendarReader = api as? any GoogleCalendarReading
         self.mailbox = mailbox
+        self.activeDestination = .mailbox(mailbox)
         self.cache = cache
         if let cache, let syncAPI = api as? any GmailSyncReading {
             synchronizer = GmailSyncCoordinator(api: syncAPI, cache: cache)
@@ -90,15 +97,29 @@ final class GmailReaderStore {
     }
 
     func changeMailbox(_ mailbox: Mailbox) {
-        guard self.mailbox != mailbox else { return }
+        guard activeDestination != .mailbox(mailbox) else { return }
         resetMailbox()
         self.mailbox = mailbox
+        self.activeDestination = .mailbox(mailbox)
+    }
+
+    func changeDestination(_ destination: SidebarDestination) {
+        if case .mailbox(let mailbox) = destination {
+            changeMailbox(mailbox)
+            return
+        }
+        guard activeDestination != destination else { return }
+        resetMailbox()
+        activeDestination = destination
     }
 
     func reset() {
         synchronizer?.cancel()
         resetMailbox()
         mailbox = .inbox
+        activeDestination = .mailbox(.inbox)
+        labels = []
+        nextLabelsFetch = .distantPast
         unreadInboxCount = nil
         draftCount = nil
         unreadCountGeneration.advance()
@@ -130,7 +151,7 @@ final class GmailReaderStore {
     // The UI calls this before starting its network refresh, so a slow or failed
     // connection never prevents the previously loaded folder from appearing.
     func restoreCachedMailbox() async {
-        guard let cache, restoredGeneration != folderGeneration, !isRestoringCache else { return }
+        guard activeDestination.mailbox != nil, let cache, restoredGeneration != folderGeneration, !isRestoringCache else { return }
         let startedMutation = mailboxMutationGeneration
         let startedFolder = folderGeneration
         let startedAccount = accountGeneration
@@ -169,11 +190,84 @@ final class GmailReaderStore {
         async let unreadCount: Void = refreshUnreadCount(for: startedAccount)
         async let drafts: Void = refreshDraftCount(for: startedAccount)
         async let contacts: Void = refreshContacts(for: startedAccount)
-        if let synchronizer { await synchronize(using: synchronizer, isUserInitiated: isUserInitiated) }
-        else { await loadPage(refreshing: true, isUserInitiated: isUserInitiated) }
+        async let labelsTask: Void = refreshLabels(for: startedAccount, force: isUserInitiated)
+        if activeDestination.mailbox == nil {
+            if case .label = activeDestination, labels.isEmpty {
+                await labelsTask
+            }
+            guard isCurrent(startedFolder) else { return }
+            await loadLabelPage(refreshing: true, isUserInitiated: isUserInitiated)
+        } else if let synchronizer {
+            await synchronize(using: synchronizer, isUserInitiated: isUserInitiated)
+        } else {
+            await loadPage(refreshing: true, isUserInitiated: isUserInitiated)
+        }
         await unreadCount
         await drafts
         await contacts
+        await labelsTask
+    }
+
+    private func refreshLabels(for startedAccount: Generation, force: Bool) async {
+        guard let labelReader, force || Date() >= nextLabelsFetch, accountGeneration == startedAccount else { return }
+        nextLabelsFetch = Date().addingTimeInterval(5 * 60)
+        do {
+            let fetched = try await labelReader.labels()
+            guard accountGeneration == startedAccount, !Task.isCancelled else { return }
+            let previousCounts = Dictionary(uniqueKeysWithValues: labels.map { ($0.id, $0.messagesUnread) })
+            var updated = fetched.map { label in
+                var copy = label
+                copy.messagesUnread = previousCounts[label.id] ?? 0
+                return copy
+            }
+            let categoryIDs = updated.filter { $0.category != nil }.map(\.id)
+            let userIDs = updated
+                .filter { $0.type == .user && !$0.isHidden }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                .prefix(50)
+                .map(\.id)
+            let idsToCount = categoryIDs + userIDs
+            let counts = await withTaskGroup(of: (String, Int?).self) { group in
+                var iterator = idsToCount.makeIterator()
+                for _ in 0..<min(4, idsToCount.count) {
+                    if let id = iterator.next() {
+                        group.addTask {
+                            (id, try? await labelReader.labelUnreadCount(id: id))
+                        }
+                    }
+                }
+                var results: [String: Int] = [:]
+                while let (id, count) = await group.next() {
+                    if let count { results[id] = count }
+                    if !Task.isCancelled, let next = iterator.next() {
+                        group.addTask {
+                            (next, try? await labelReader.labelUnreadCount(id: next))
+                        }
+                    }
+                }
+                return results
+            }
+            guard accountGeneration == startedAccount, !Task.isCancelled else { return }
+            for index in updated.indices {
+                if let count = counts[updated[index].id] {
+                    updated[index].messagesUnread = count
+                }
+            }
+            labels = updated
+            nextLabelsFetch = Date().addingTimeInterval(120)
+        } catch {
+            if !(error is CancellationError) {
+                Log.api.error("Could not refresh Gmail labels: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    func resolvedLabelID(for destination: SidebarDestination) -> String? {
+        switch destination {
+        case .mailbox: nil
+        case .category(let category): category.rawValue
+        case .label(let name): labels.first { $0.type == .user && $0.name == name }?.id
+        }
     }
 
     /// Keeps a local copy of the account's Google contacts, fetched again every few hours.
@@ -254,14 +348,22 @@ final class GmailReaderStore {
         mailboxError = error.localizedDescription
     }
 
-    var canArchive: Bool { mailbox == .inbox && mutator != nil }
-    var canTrash: Bool { ![.trash, .outbox].contains(mailbox) && mutator != nil }
+    var canArchive: Bool { activeDestination.mailbox == .inbox && mutator != nil }
+    var canTrash: Bool { (activeDestination.mailbox.map { ![.trash, .outbox].contains($0) } ?? true) && mutator != nil }
     var canSearch: Bool { searcher != nil }
 
     /// One page of Gmail search results. Nothing is cached or added to the folder list.
     func search(_ query: String, in mailbox: Mailbox?, pageToken: String?) async throws -> GmailPage {
         guard let searcher else { throw GmailError.permissionRequired }
         return try await searcher.search(query, in: mailbox, pageToken: pageToken)
+    }
+
+    func search(_ query: String, inLabelNamed destination: SidebarDestination, pageToken: String?) async throws -> GmailPage {
+        guard let labelReader else { throw GmailError.permissionRequired }
+        guard let labelID = resolvedLabelID(for: destination) else {
+            return GmailPage(conversations: [], nextPageToken: nil)
+        }
+        return try await labelReader.threads(labelID: labelID, matching: query, pageToken: pageToken)
     }
 
     /// Archives or trashes a conversation, then drops it from the loaded list right away.
@@ -272,11 +374,16 @@ final class GmailReaderStore {
         return await mutate(id, onRemoved: onRemoved) { try await mutator.archive(threadID: id) }
     }
 
+    /// Removes a conversation from Inbox without hiding it from the current Gmail label/category view.
+    func archiveInPlace(_ id: String) async {
+        await setLabel("INBOX", false, id)
+    }
+
     @discardableResult
     func trash(_ id: String, fromAnyFolder: Bool = false, onRemoved: () -> Void = {}) async -> Bool {
         guard fromAnyFolder ? canModifyLabels : canTrash, let mutator else { return false }
         // In Drafts, "delete" means the drafts. Trashing the thread would also take a conversation they answer.
-        if mailbox == .drafts, !fromAnyFolder, let drafter {
+        if activeDestination == .mailbox(.drafts), !fromAnyFolder, let drafter {
             let draftMessages = (conversations.first { $0.id == id } ?? selectedConversation.flatMap { $0.id == id ? $0 : nil })?
                 .messages.filter { $0.labelIDs.contains("DRAFT") }.map(\.id) ?? []
             return await mutate(id, onRemoved: onRemoved) {
@@ -416,6 +523,7 @@ final class GmailReaderStore {
         }
         if let selected = selectedConversation, selected.id == id { selectedConversation = selected.setting(label, to: on) }
         if let cached = bodies[id] { bodies[id] = cached.setting(label, to: on) }
+        if label == "UNREAD" { nextLabelsFetch = .distantPast }
         // Persist through Gmail history and refresh the unread badge.
         await refresh()
     }
@@ -474,7 +582,65 @@ final class GmailReaderStore {
 
     func loadMore() async {
         guard nextPageToken != nil else { return }
-        await loadPage(refreshing: false)
+        if activeDestination.mailbox == nil {
+            await loadLabelPage(refreshing: false)
+        } else {
+            await loadPage(refreshing: false)
+        }
+    }
+
+    private func loadLabelPage(refreshing: Bool, isUserInitiated: Bool = false) async {
+        guard !isLoadingMailbox, let labelReader else { return }
+        let startedMutation = mailboxMutationGeneration
+        let startedFolder = folderGeneration
+        let target = activeDestination
+        guard let labelID = resolvedLabelID(for: target) else {
+            if refreshing {
+                conversations = []
+                nextPageToken = nil
+                lastRefreshed = Date()
+                showingCachedMail = false
+                mailboxError = nil
+                mailboxVersion += 1
+            }
+            return
+        }
+        let pageToken = refreshing ? nil : nextPageToken
+        isLoadingMailbox = true
+        isLoadingMore = !refreshing
+        mailboxError = nil
+        defer {
+            if folderGeneration == startedFolder {
+                isLoadingMailbox = false
+                isLoadingMore = false
+            }
+        }
+        do {
+            let page = try await labelReader.threads(labelID: labelID, matching: nil, pageToken: pageToken)
+            try Task.checkCancellation()
+            guard isCurrent(startedFolder, mutation: startedMutation) else { return }
+            let next = page.nextPageToken == pageToken ? nil : page.nextPageToken
+            if refreshing {
+                conversations = page.conversations
+                bodies = [:]
+                mailboxVersion += 1
+                consecutiveRefreshFailures = 0
+            } else {
+                let existing = Set(conversations.map(\.id))
+                conversations += page.conversations.filter { !existing.contains($0.id) }
+            }
+            nextPageToken = next
+            lastRefreshed = Date()
+            showingCachedMail = false
+        } catch {
+            guard isCurrent(startedFolder), !MailNetworkFailure.isCancellation(error) else { return }
+            if refreshing {
+                recordRefreshFailure(error, isUserInitiated: isUserInitiated)
+            } else {
+                Log.sync.error("Loading the next label page failed: \(error.localizedDescription)")
+                mailboxError = error.localizedDescription
+            }
+        }
     }
 
     private func loadPage(refreshing: Bool, isUserInitiated: Bool = false) async {

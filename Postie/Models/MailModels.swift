@@ -49,6 +49,7 @@ struct MailMessage: Identifiable, Equatable {
     var htmlBody: String? = nil
     var attachments: [MailAttachment] = []
     var calendarSources: [CalendarSource] = []
+    var inlineImages: [InlineImage] = []
 
     var initials: String {
         senderName.split(separator: " ").prefix(2).compactMap { $0.first }.map(String.init).joined()

@@ -10,14 +10,14 @@ struct ConversationListView: View {
     private var hub: MailHub { model.hub }
 
     private struct UpdateContext: Equatable {
-        let mailbox: Mailbox
+        let destination: SidebarDestination
         let query: String
         let scope: SearchScope
         let accounts: [String]
     }
 
     private var updateContext: UpdateContext {
-        UpdateContext(mailbox: hub.mailbox, query: hub.searchQuery, scope: hub.searchScope,
+        UpdateContext(destination: hub.destination, query: hub.searchQuery, scope: hub.searchScope,
                       accounts: hub.sessions.map(\.id))
     }
 
@@ -34,7 +34,7 @@ struct ConversationListView: View {
                 Divider()
             }
             if hub.isSearchActive {
-                SearchHeader(query: hub.searchQuery, folderTitle: hub.mailbox.title,
+                SearchHeader(query: hub.searchQuery, folderTitle: hub.destinationTitle,
                              isSearching: hub.isSearching, scope: $model.searchScope)
                 Divider()
             }
@@ -109,7 +109,7 @@ struct ConversationListView: View {
                 .overlay {
                     if hub.conversations.isEmpty {
                         ListPlaceholder(isLoading: hub.isLoadingMailbox || hub.isRestoringCache,
-                                        isSearching: hub.isSearchActive, mailbox: hub.mailbox)
+                                        isSearching: hub.isSearchActive, destination: hub.destination)
                             .allowsHitTesting(false)
                             .transition(.opacity)
                     }
@@ -123,7 +123,7 @@ struct ConversationListView: View {
                 MailboxStatusView(count: hub.loadedCount, isLoading: hub.isLoadingMailbox,
                                   isLoadingMore: hub.isLoadingMore, isSearching: hub.isSearchActive,
                                   hasMorePages: hub.hasMorePages, showingSavedMail: hub.showingCachedMail,
-                                  lastRefreshed: hub.lastRefreshed, isOutbox: hub.mailbox == .outbox)
+                                  lastRefreshed: hub.lastRefreshed, isOutbox: hub.isShowingOutbox)
                     .transition(.opacity)
             }
         }
@@ -182,7 +182,7 @@ private struct ConversationContextMenu: View {
 private struct ListPlaceholder: View {
     let isLoading: Bool
     let isSearching: Bool
-    let mailbox: Mailbox
+    let destination: SidebarDestination
 
     var body: some View {
         if isLoading, isSearching {
@@ -197,31 +197,39 @@ private struct ListPlaceholder: View {
             } description: {
                 Text("Try other words, or use Gmail search such as from:name or has:attachment.")
             }
-        } else if mailbox == .outbox {
-            ContentUnavailableView {
-                Label("Outbox is empty", systemImage: mailbox.symbol)
-            } description: {
-                Text("Messages that are waiting to be sent, or could not be, appear here.")
-            }
-        } else if mailbox == .inbox {
-            ContentUnavailableView {
-                Label("You’re all caught up", systemImage: "checkmark.circle")
-            } description: {
-                Text("New conversations will appear here.")
+        } else if let mailbox = destination.mailbox {
+            if mailbox == .outbox {
+                ContentUnavailableView {
+                    Label("Outbox is empty", systemImage: mailbox.symbol)
+                } description: {
+                    Text("Messages that are waiting to be sent, or could not be, appear here.")
+                }
+            } else if mailbox == .inbox {
+                ContentUnavailableView {
+                    Label("You’re all caught up", systemImage: "checkmark.circle")
+                } description: {
+                    Text("New conversations will appear here.")
+                }
+            } else {
+                ContentUnavailableView {
+                    Label(mailbox == .drafts ? String(localized: "No drafts")
+                          : mailbox == .sent ? String(localized: "No sent mail")
+                          : mailbox == .trash ? String(localized: "Trash is empty")
+                          : mailbox == .junk ? String(localized: "No junk mail")
+                          : String(localized: "No archived mail"), systemImage: mailbox.symbol)
+                } description: {
+                    Text(mailbox == .drafts ? String(localized: "Messages you’re writing are saved here.")
+                         : mailbox == .sent ? String(localized: "Messages you send appear here.")
+                         : mailbox == .trash ? String(localized: "Messages moved to Trash appear here.")
+                         : mailbox == .junk ? String(localized: "Mail marked as junk appears here.")
+                         : String(localized: "Archived conversations appear here."))
+                }
             }
         } else {
             ContentUnavailableView {
-                Label(mailbox == .drafts ? String(localized: "No drafts")
-                      : mailbox == .sent ? String(localized: "No sent mail")
-                      : mailbox == .trash ? String(localized: "Trash is empty")
-                      : mailbox == .junk ? String(localized: "No junk mail")
-                      : String(localized: "No archived mail"), systemImage: mailbox.symbol)
+                Label("No conversations in \(destination.title)", systemImage: destination.symbol)
             } description: {
-                Text(mailbox == .drafts ? String(localized: "Messages you’re writing are saved here.")
-                     : mailbox == .sent ? String(localized: "Messages you send appear here.")
-                     : mailbox == .trash ? String(localized: "Messages moved to Trash appear here.")
-                     : mailbox == .junk ? String(localized: "Mail marked as junk appears here.")
-                     : String(localized: "Archived conversations appear here."))
+                Text("Messages with this Gmail label appear here.")
             }
         }
     }

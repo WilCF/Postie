@@ -33,7 +33,7 @@ struct ConversationDetailView: View {
                         GmailErrorBanner(message: error, retry: model.retrySelection)
                         Divider()
                     }
-                    if hub.mailbox == .outbox, !hub.isSearchActive {
+                    if hub.isShowingOutbox, !hub.isSearchActive {
                         OutboxBanner(model: model, key: key)
                         Divider()
                     }

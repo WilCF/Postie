@@ -99,18 +99,22 @@ final class InboxModel {
     }
 
     func changeMailbox(_ mailbox: Mailbox) {
-        guard mailbox != hub.mailbox else { return }
+        changeDestination(.mailbox(mailbox))
+    }
+
+    func changeDestination(_ destination: SidebarDestination) {
+        guard destination != hub.destination else { return }
         multipleSelection = []
         selection.reset()
         searchText = ""
         selectionBeforeSearch = nil
-        hub.changeMailbox(mailbox)
+        hub.changeDestination(destination)
     }
 
     /// The fully loaded conversation that Reply and Forward act on. Its account is the one that sends the response.
     var openConversation: GmailConversation? {
         guard let selectedID, hub.sendingAccounts.contains(where: { $0.id == selectedID.accountID }),
-              hub.mailbox != .outbox, hub.mailbox != .drafts else { return nil }
+              !hub.isShowingOutbox, !hub.isShowingDrafts else { return nil }
         return hub.openConversation(for: selectedID)
     }
 
@@ -244,10 +248,13 @@ final class InboxModel {
     @discardableResult
     func remove(_ key: ConversationKey, archiving: Bool, registersUndo: Bool = true,
                 onAccepted: ((MailRemovalReceipt) -> Void)? = nil) -> Task<Void, Never>? {
+        if archiving, !hub.isShowingMailbox, !hub.isSearchActive {
+            return Task { await hub.archiveInPlace(key) }
+        }
         let receipt = hub.conversation(for: key).map { MailRemovalReceipt(key: key, archiving: archiving, labels: $0.labelIDs) }
-        let isReversible = archiving || hub.mailbox != .drafts || hub.isSearchActive
+        let isReversible = archiving || !hub.isShowingDrafts || hub.isSearchActive
         guard let token = selection.beginRemoval(of: key, visibleIDs: conversationKeys) else { return nil }
-        let mailbox = hub.mailbox
+        let destination = hub.destination
         let query = hub.searchQuery
         let scope = hub.searchScope
         return Task {
@@ -269,7 +276,7 @@ final class InboxModel {
                 onAccepted?(receipt)
             }
             if !accepted, removalRevision == selection.revision,
-               hub.mailbox == mailbox, hub.searchQuery == query, hub.searchScope == scope,
+               hub.destination == destination, hub.searchQuery == query, hub.searchScope == scope,
                hub.list[key] != nil {
                 selection.select(key)
             }
@@ -377,10 +384,10 @@ final class InboxModel {
         let anyUnread = items.contains { $0.conversation.isUnread }
         let anyUnflagged = items.contains { !$0.conversation.isStarred }
         return MailActions(
-            currentMailbox: hub.mailbox,
+            currentMailbox: hub.destination.mailbox,
             selectMailbox: { [self] in changeMailbox($0) },
             newMessage: canCompose ? { [self] in newMessage() } : nil,
-            refresh: hub.isLoadingMailbox || hub.mailbox == .outbox ? nil : { [self] in refresh() },
+            refresh: hub.isLoadingMailbox || hub.isShowingOutbox ? nil : { [self] in refresh() },
             archive: !keys.isEmpty && keys.allSatisfy({ hub.canArchive($0) && !isRemoving($0) })
                 ? { [self] in remove(keys, archiving: true) } : nil,
             trash: !keys.isEmpty && keys.allSatisfy({ hub.canTrash($0) && !isRemoving($0) })

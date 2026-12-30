@@ -2,7 +2,7 @@ import SwiftUI
 
 /// What the active window can do right now. A nil action disables its menu item.
 struct MailActions {
-    var currentMailbox: Mailbox
+    var currentMailbox: Mailbox?
     var selectMailbox: (Mailbox) -> Void
     var newMessage: (() -> Void)?
     var refresh: (() -> Void)?

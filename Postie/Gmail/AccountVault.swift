@@ -28,13 +28,20 @@ nonisolated struct KeychainError: Error, LocalizedError {
 
 nonisolated struct KeychainAccountVault: AccountVault {
     private let service = "sk.kulman.Postie.google-accounts"
+    private let usesDataProtection: Bool = {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        return SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil) != nil
+    }()
 
     private func query(id: String? = nil) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecUseDataProtectionKeychain as String: true
+            kSecAttrService as String: service
         ]
+        // Ad-hoc signed builds lack the keychain-access-groups entitlement and fail with errSecMissingEntitlement (-34018) on the Data Protection keychain.
+        if usesDataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
         if let id { query[kSecAttrAccount as String] = id }
         return query
     }
@@ -58,7 +65,9 @@ nonisolated struct KeychainAccountVault: AccountVault {
         guard update == errSecItemNotFound else { throw KeychainError(status: update) }
         var add = query(id: account.id)
         add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        if usesDataProtection {
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        }
         let status = SecItemAdd(add as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }

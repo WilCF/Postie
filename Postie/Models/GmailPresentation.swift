@@ -15,7 +15,8 @@ extension GmailConversation {
                                 ? ($0.bodyLoaded ? $0.body : $0.snippet + "\n\n" + String(localized: "This message body has not been downloaded. Connect to Gmail to read it."))
                                 : $0.snippet,
                             htmlBody: includingBodies ? $0.htmlBody : nil, attachments: $0.attachments,
-                            calendarSources: $0.calendarSources)
+                            calendarSources: $0.calendarSources,
+                            inlineImages: includingBodies ? $0.inlineImages : [])
             },
             mailbox: mailbox, isUnread: isUnread, isStarred: isStarred
         )

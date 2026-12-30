@@ -145,6 +145,9 @@ actor GmailCache {
         migrator.registerMigration("calendar-v3") { db in
             try db.execute(sql: "ALTER TABLE messages ADD COLUMN calendarSources BLOB")
         }
+        migrator.registerMigration("inline-images-v4") { db in
+            try db.execute(sql: "ALTER TABLE messages ADD COLUMN inlineImages BLOB")
+        }
         try migrator.migrate(database)
     }
 
@@ -426,11 +429,21 @@ actor GmailCache {
             let calendarSources = (row["calendarSources"] as Data?).flatMap {
                 try? JSONDecoder().decode([CalendarSource].self, from: $0)
             }
+            let htmlBody: String? = row["htmlBody"]
+            let rawInlineImages = row["inlineImages"] as Data?
+            let inlineImages = rawInlineImages.flatMap {
+                try? JSONDecoder().decode([InlineImage].self, from: $0)
+            }
+            let storedBodyLoaded: Bool = row["bodyLoaded"]
+            let needsInlineImageRefresh = rawInlineImages == nil
+                && htmlBody?.range(of: "cid:", options: .caseInsensitive) != nil
             return GmailMessage(id: messageID, senderName: row["senderName"], senderEmail: row["senderEmail"],
                                 recipient: row["recipient"], cc: row["cc"], date: Date(timeIntervalSince1970: row["date"]),
-                                snippet: row["snippet"], body: (row["body"] as String?) ?? "", bodyLoaded: row["bodyLoaded"],
-                                htmlBody: row["htmlBody"], attachments: attachments,
+                                snippet: row["snippet"], body: (row["body"] as String?) ?? "",
+                                bodyLoaded: storedBodyLoaded && !needsInlineImageRefresh,
+                                htmlBody: htmlBody, attachments: attachments,
                                 calendarSources: calendarSources ?? CalendarSource.fromAttachments(attachments),
+                                inlineImages: inlineImages ?? [],
                                 replyTo: row["replyTo"],
                                 labelIDs: Set(labels))
         }
@@ -471,6 +484,12 @@ actor GmailCache {
                     THEN calendarSources ELSE ? END WHERE accountID = ? AND id = ?
                 """, arguments: [keepBody, try JSONEncoder().encode([CalendarSource]()),
                                  try JSONEncoder().encode(message.calendarSources), accountID, message.id])
+            // Keep inlineImages NULL until a full message body fetch runs so pre-v4 and metadata rows refresh once if they use cid:.
+            if !keepBody {
+                let storableImages = CIDImageResolver.stripOversizedInlineData(from: message.inlineImages)
+                try db.execute(sql: "UPDATE messages SET inlineImages = ? WHERE accountID = ? AND id = ?",
+                               arguments: [try JSONEncoder().encode(storableImages), accountID, message.id])
+            }
             try db.execute(sql: "DELETE FROM attachments WHERE accountID = ? AND messageID = ?", arguments: [accountID, message.id])
             for (position, attachment) in message.attachments.enumerated() {
                 try db.execute(sql: """

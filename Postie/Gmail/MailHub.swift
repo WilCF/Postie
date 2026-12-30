@@ -99,6 +99,7 @@ final class MailHub {
     let accounts: AccountStore
     private(set) var sessions: [AccountSession] = []
     private(set) var mailbox: Mailbox = .inbox
+    private(set) var destination: SidebarDestination = .mailbox(.inbox)
     private(set) var localDrafts: [ComposeDraft] = []
     private(set) var queuedMessageNoticeID: UUID?
     private var recoveryRevision = 0
@@ -119,7 +120,7 @@ final class MailHub {
     @ObservationIgnored private var searchRemovals: [ConversationKey: Int] = [:]
     private(set) var calendarResponses: [CalendarResponseKey: CalendarInvitation.Response] = [:]
     private(set) var calendarRepliesInFlight: Set<CalendarResponseKey> = []
-    @ObservationIgnored private var folderListCache: (revisions: [ReaderRevision], outboxRevision: Int, recoveryRevision: Int, mailbox: Mailbox, list: MergedList)?
+    @ObservationIgnored private var folderListCache: (revisions: [ReaderRevision], outboxRevision: Int, recoveryRevision: Int, destination: SidebarDestination, list: MergedList)?
     @ObservationIgnored private var searchTokens: [String: String] = [:]
     @ObservationIgnored private var searchGeneration = Generation()
     /// Drafts being edited, so opening one again brings its window forward.
@@ -217,7 +218,11 @@ final class MailHub {
             }
         }
         let reader = GmailReaderStore(api: api, mailbox: mailbox, cache: savedSession)
-        await reader.restoreCachedMailbox()
+        if destination != .mailbox(mailbox) {
+            reader.changeDestination(destination)
+        } else {
+            await reader.restoreCachedMailbox()
+        }
         return AccountSession(identity: identity, reader: reader)
     }
 
@@ -242,14 +247,32 @@ final class MailHub {
 
     // MARK: Folders
 
+    var isShowingMailbox: Bool { destination.mailbox != nil }
+    var isShowingOutbox: Bool { destination == .mailbox(.outbox) }
+    var isShowingDrafts: Bool { destination == .mailbox(.drafts) }
+    var destinationTitle: String { destination.title }
+
     var sidebarBadges: [Mailbox: Int] {
         [.inbox: unreadInboxCount ?? 0, .drafts: draftCount + localDrafts.count, .outbox: outboxCount]
     }
 
+    var categoryUnreadCounts: [GmailCategory: Int] {
+        GmailLabelTree.categoryUnreadCounts(from: sessions.flatMap(\.reader.labels))
+    }
+
+    var labelSections: GmailLabelSections {
+        GmailLabelTree.build(from: sessions.flatMap(\.reader.labels))
+    }
+
     func changeMailbox(_ mailbox: Mailbox) {
-        guard self.mailbox != mailbox else { return }
-        self.mailbox = mailbox
-        for session in sessions { session.reader.changeMailbox(mailbox) }
+        changeDestination(.mailbox(mailbox))
+    }
+
+    func changeDestination(_ destination: SidebarDestination) {
+        guard self.destination != destination else { return }
+        self.destination = destination
+        if let mailbox = destination.mailbox { self.mailbox = mailbox }
+        for session in sessions { session.reader.changeDestination(destination) }
     }
 
     /// Shows what is saved for the current folder, then asks Gmail for anything new, for every account at once.
@@ -303,12 +326,12 @@ final class MailHub {
 
     private var folderList: MergedList {
         let revisions = sessions.map { ReaderRevision(accountID: $0.id, revision: $0.reader.conversationsRevision) }
-        let outboxRevision = mailbox == .outbox ? outbox.revision : 0
-        if let cache = folderListCache, cache.revisions == revisions, cache.outboxRevision == outboxRevision, cache.recoveryRevision == recoveryRevision, cache.mailbox == mailbox {
+        let outboxRevision = isShowingOutbox ? outbox.revision : 0
+        if let cache = folderListCache, cache.revisions == revisions, cache.outboxRevision == outboxRevision, cache.recoveryRevision == recoveryRevision, cache.destination == destination {
             return cache.list
         }
         var merged: [MergedConversation]
-        if mailbox == .outbox {
+        if isShowingOutbox {
             merged = outbox.items.compactMap { item in
                 session(for: item.accountID).map { MergedConversation(key: ConversationKey(accountID: $0.id, threadID: item.id), conversation: outboxConversation(item, from: $0)) }
             }
@@ -321,7 +344,7 @@ final class MailHub {
             }
             .sorted { $0.conversation.latestDate > $1.conversation.latestDate }
         }
-        if mailbox == .drafts {
+        if isShowingDrafts {
             merged += localDrafts.compactMap { draft in
                 guard let accountID = draft.accountID, session(for: accountID) != nil else { return nil }
                 let id = "local-draft:" + draft.id
@@ -336,7 +359,7 @@ final class MailHub {
             merged.sort { $0.conversation.latestDate > $1.conversation.latestDate }
         }
         let list = MergedList(merged)
-        folderListCache = (revisions, outboxRevision, recoveryRevision, mailbox, list)
+        folderListCache = (revisions, outboxRevision, recoveryRevision, destination, list)
         return list
     }
 
@@ -387,7 +410,8 @@ final class MailHub {
         guard !query.isEmpty else { return }
         let generation = searchGeneration
         let removalRevision = searchRemovalRevision
-        let folder: Mailbox? = searchScope == .folder ? mailbox : nil
+        let folder: Mailbox? = searchScope == .folder && isShowingMailbox ? mailbox : nil
+        let labelDestination: SidebarDestination? = searchScope == .folder && !isShowingMailbox ? destination : nil
         let targets = sessions.filter { $0.reader.canSearch && (!pageAfter || searchTokens[$0.id] != nil) }
         isSearching = true
         isLoadingMoreSearchResults = pageAfter
@@ -407,7 +431,14 @@ final class MailHub {
                 let id = session.id
                 let token = pageAfter ? searchTokens[id] : nil
                 group.addTask {
-                    do { return (id, .success(try await reader.search(query, in: folder, pageToken: token))) }
+                    do {
+                        let page = if let labelDestination {
+                            try await reader.search(query, inLabelNamed: labelDestination, pageToken: token)
+                        } else {
+                            try await reader.search(query, in: folder, pageToken: token)
+                        }
+                        return (id, .success(page))
+                    }
                     catch { return (id, .failure(error)) }
                 }
             }
@@ -464,11 +495,11 @@ final class MailHub {
     /// Messages waiting to be sent or that could not be, for the badge next to the Outbox folder.
     var outboxCount: Int { outbox.items.count }
 
-    var isLoadingMailbox: Bool { isSearchActive ? isSearching : mailbox != .outbox && sessions.contains { $0.reader.isLoadingMailbox } }
+    var isLoadingMailbox: Bool { isSearchActive ? isSearching : !isShowingOutbox && sessions.contains { $0.reader.isLoadingMailbox } }
     var isLoadingMore: Bool { isSearchActive ? isLoadingMoreSearchResults : sessions.contains { $0.reader.isLoadingMore } }
     var isRestoringCache: Bool { sessions.contains { $0.reader.isRestoringCache } }
     var showingCachedMail: Bool { !isSearchActive && sessions.contains { $0.reader.showingCachedMail } }
-    var hasMorePages: Bool { isSearchActive ? !searchTokens.isEmpty : mailbox != .outbox && sessions.contains { $0.reader.nextPageToken != nil } }
+    var hasMorePages: Bool { isSearchActive ? !searchTokens.isEmpty : !isShowingOutbox && sessions.contains { $0.reader.nextPageToken != nil } }
     var lastRefreshed: Date? { sessions.compactMap(\.reader.lastRefreshed).min() }
     var mailboxVersion: Int { sessions.reduce(searchVersion) { $0 + $1.reader.mailboxVersion } }
     var loadedCount: Int { list.conversations.count }
@@ -595,7 +626,7 @@ final class MailHub {
     /// The fully loaded conversation, once its owner has opened it.
     func openConversation(for key: ConversationKey?) -> GmailConversation? {
         if let key, pendingRemovals.contains(key) { return nil }
-        if mailbox == .outbox, !isSearchActive { return key.flatMap { folderList[$0]?.conversation } }
+        if isShowingOutbox, !isSearchActive { return key.flatMap { folderList[$0]?.conversation } }
         if let key, localDraft(for: key) != nil { return folderList[key]?.conversation }
         guard let key, let selected = session(for: key.accountID)?.reader.selectedConversation,
               selected.id == key.threadID else { return nil }
@@ -612,7 +643,7 @@ final class MailHub {
 
     func canModifyLabels(_ key: ConversationKey?) -> Bool {
         if let key, localDraft(for: key) != nil { return false }
-        if mailbox == .outbox, !isSearchActive { return false }
+        if isShowingOutbox, !isSearchActive { return false }
         return key.flatMap { session(for: $0.accountID)?.reader.canModifyLabels } ?? false
     }
 
@@ -624,8 +655,8 @@ final class MailHub {
 
     func canArchive(_ key: ConversationKey?) -> Bool {
         guard let key, !pendingRemovals.contains(key) else { return false }
-        if isSearchActive {
-            return searchResult(key)?.labelIDs.contains("INBOX") == true && canModifyLabels(key)
+        if isSearchActive || !isShowingMailbox {
+            return conversation(for: key)?.labelIDs.contains("INBOX") == true && canModifyLabels(key)
         }
         return mailbox != .drafts && mailbox != .outbox && session(for: key.accountID)?.reader.canArchive ?? false
     }
@@ -633,8 +664,8 @@ final class MailHub {
     func canTrash(_ key: ConversationKey?) -> Bool {
         guard let key, !pendingRemovals.contains(key) else { return false }
         if localDraft(for: key) != nil { return true }
-        if isSearchActive {
-            guard let labels = searchResult(key)?.labelIDs else { return false }
+        if isSearchActive || !isShowingMailbox {
+            guard let labels = conversation(for: key)?.labelIDs else { return false }
             return !labels.contains("TRASH") && canModifyLabels(key)
         }
         return session(for: key.accountID)?.reader.canTrash ?? false
@@ -642,11 +673,16 @@ final class MailHub {
 
     /// Opens a conversation in its account and closes whatever another account had open.
     func select(_ key: ConversationKey?) async {
-        let queued = mailbox == .outbox && !isSearchActive
+        let queued = isShowingOutbox && !isSearchActive
         for session in sessions where queued || session.id != key?.accountID { await session.reader.select(nil) }
         // Queued mail is not in Gmail yet: there is nothing to load.
         guard !queued, let key, localDraft(for: key) == nil, let session = session(for: key.accountID) else { return }
         await session.reader.select(key.threadID)
+    }
+
+    func archiveInPlace(_ key: ConversationKey) async {
+        guard canArchive(key), let session = session(for: key.accountID) else { return }
+        await session.reader.archiveInPlace(key.threadID)
     }
 
     @discardableResult
@@ -763,7 +799,7 @@ final class MailHub {
     }
 
     func canActOnOutboxItem(_ key: ConversationKey?) -> Bool {
-        guard mailbox == .outbox, !isSearchActive, let key, let item = outbox.item(key.threadID) else { return false }
+        guard isShowingOutbox, !isSearchActive, let key, let item = outbox.item(key.threadID) else { return false }
         return item.state != .sending
     }
 
@@ -831,7 +867,7 @@ final class MailHub {
     }
 
     private func localDraft(for key: ConversationKey) -> ComposeDraft? {
-        guard !isSearchActive, mailbox == .drafts else { return nil }
+        guard !isSearchActive, isShowingDrafts else { return nil }
         return localDrafts.first { "local-draft:" + $0.id == key.threadID && $0.accountID == key.accountID }
     }
 
@@ -869,7 +905,7 @@ final class MailHub {
     /// Whether the open conversation has a draft that can be edited.
     func canEditDraft(_ key: ConversationKey?) -> Bool {
         if let key, localDraft(for: key) != nil { return true }
-        guard let key, mailbox == .drafts, !isSearchActive, let reader = session(for: key.accountID)?.reader, reader.canDraft else { return false }
+        guard let key, isShowingDrafts, !isSearchActive, let reader = session(for: key.accountID)?.reader, reader.canDraft else { return false }
         return draftMessage(in: key) != nil
     }
 
