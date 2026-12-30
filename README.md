@@ -7,6 +7,17 @@ subscriptions, AI features, or workspace bloat.
 
 ![Postie](docs/postie.png)
 
+## Fork Updates & Fixes
+
+This fork ([`WilCF/Postie`](https://github.com/WilCF/Postie)) extends upstream Postie with changes authored with **Gemini Helium** (see [`docs/PROMPTS.md`](docs/PROMPTS.md) for the full prompt engineering log):
+
+- **CID (embedded) images:** Extracts non-attachment `Content-ID` `image/*` MIME parts (both inline bytes and attachment-backed parts cached on disk via `AttachmentLoader`), resolves `cid:` references in `src`, `background`, and CSS `url(...)` to `data:` URIs under Postie's existing CSP, and caches them in SQLite (`inline-images-v4` migration, with a one-time refresh for pre-existing cached CID messages).
+- **Read-only Gmail labels & categories sidebar:** Adds a collapsible **Categories** group (`Social`, `Updates`, `Forums`, `Promotions`) and nested user **Labels** (splitting `/` paths into collapsible hierarchies and tucking `labelHide` labels under **More**), with throttled unread counts merged across accounts, label-scoped search, and in-place archiving.
+- **Fork OAuth override:** Adds `#include? "Google.local.xcconfig"` to [`Configuration/Google.xcconfig`](Configuration/Google.xcconfig) so local overrides (and `GOOGLE_CLIENT_ID` / `GOOGLE_REVERSED_CLIENT_ID` GitHub Actions secrets) take effect without committing credentials.
+- **Ad-hoc signing Keychain fallback:** Falls back to the standard macOS login Keychain when ad-hoc signed builds lack the `keychain-access-groups` entitlement, avoiding `errSecMissingEntitlement (-34018)`.
+- **Update safety:** Repoints `SUFeedURL` to `WilCF/Postie` and disables automatic Sparkle update checks (`SUEnableAutomaticChecks = false`) so fork builds do not overwrite themselves with upstream releases.
+- **GitHub Actions release workflow:** Adds [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) to test, build, ad-hoc sign, and package a macOS `.dmg` release.
+
 ## Features
 
 - Native SwiftUI macOS app
@@ -137,9 +148,18 @@ More details are in the [privacy policy](https://postie.kulman.sk/privacy).
 ## Download
 
 Download the `.dmg` from the
-[latest release](https://github.com/igorkulman/Postie/releases/latest), open it
-and drag Postie to your Applications folder. The app is signed with a Developer ID
-and notarized by Apple, and updates itself from then on. See [CHANGELOG.md](CHANGELOG.md) for what changed.
+[fork releases](https://github.com/WilCF/Postie/releases) (or upstream
+[latest release](https://github.com/igorkulman/Postie/releases/latest)), open it
+and drag Postie to your Applications folder. Fork builds are ad-hoc signed without
+Apple Developer ID notarization and have automatic Sparkle updates disabled; if
+macOS Gatekeeper blocks launch, run:
+
+```bash
+xattr -cr /Applications/Postie.app
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for upstream history and
+[docs/PROMPTS.md](docs/PROMPTS.md) for this fork's prompt log.
 
 ## Requirements
 
